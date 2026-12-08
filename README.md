@@ -1,159 +1,172 @@
 # RoomMate AI
 
-Üniversite öğrencileri için ev arkadaşı bulma projesi. Frontend React/Vite, mevcut API Django REST Framework, veritabanı PostgreSQL kullanır.
+RoomMate AI, üniversite öğrencilerinin ev arkadaşı adaylarını keşfetmesine, yaşam alışkanlıklarına göre uyum skoru görmesine ve ev veya oda ilanı yayımlamasına yardımcı olur.
 
-- **Beyhan:** frontend, veritabanı şeması, bağlantı/kurulum betikleri ve belgeler.
-- **Yaren:** `backend/` ve `ai/` kaynakları, API'ler ve eşleştirme algoritması.
+- Yaşam profili oluşturun, konum ve bütçe tercihlerinizi kaydedin.
+- Aday profillerini inceleyin, uyum skorunu ve açıklamalarını görün, özel mesaj gönderin.
+- Fotoğraflı ev ve oda ilanlarını şehir, ilçe, kira ve ilan türüne göre filtreleyin. Koordinatı olan ilanları haritada görün.
 
-Proje kayıt ve oturum yönetimi, yaşam profili, aday listesi, modelle uyum hesabı, özel mesajlaşma ve fotoğraflı kiralık ev veya oda ilanlarını içerir.
+## Mimari
 
-## Gereksinimler
+```mermaid
+flowchart LR
+    UI["Tarayıcı · React arayüzü"]
+    Vite["Vite · geliştirme sunucusu"]
+    API["Django REST Framework · /api/"]
+    DB[("PostgreSQL")]
+    ML["Python uyum hesabı"]
+    Model["uyum_modeli.joblib"]
+    Maps["Google Maps veya Leaflet / OpenStreetMap"]
 
-- Windows PowerShell; Python 3.13 (`py -3.13`), Node.js 24 ve npm.
-- PostgreSQL 18 ve psql. Bu projenin yerel varsayılan portu **5433**; PostgreSQL'in kurulum varsayılanı olan 5432 ile karıştırmayın. Kurulum sırasında 5433 seçin veya mevcut servis portunu kontrol edin. Mevcut PostgreSQL servisini/veritabanını silmeyin.
-- İnternet: ilk Python/npm paket kurulumu için. Ana sayfa mevcut Unsplash görselini ve Google Fonts kullanır; yazı tipleri için sistem alternatifi vardır.
+    Vite -->|Arayüz dosyaları| UI
+    UI -->|API istekleri| Vite
+    Vite -->|Geliştirme proxy'si| API
+    API -->|Django ORM| DB
+    API -->|İki profilin özellikleri| ML
+    ML -->|Modeli yükler| Model
+    UI -->|Harita görünümü| Maps
+```
 
-Bu belgede bütün komutlar deponun **kök klasöründen** çalıştırılır. Makineye özel mutlak proje yolu kullanılmaz.
+### Veritabanı ilişkileri
 
-## 1. Yerel sırları hazırlayın
+Django migration’larıyla oluşturulan uygulama tabloları ve temel alanları aşağıdadır. İlan fotoğrafları PostgreSQL’de ikili veri olarak saklanır. Mesajlar iki kullanıcı arasındaki gönderen ve alıcı ilişkileri üzerinden konuşma olarak listelenir.
+
+```mermaid
+erDiagram
+    auth_user ||--o| profil_profil : "profil sahibi"
+    auth_user ||--o{ roommate_listing : "yayımlar"
+    roommate_listing ||--o{ roommate_listing_photo : "fotoğrafları içerir"
+    auth_user ||--o{ mesajlar_mesaj : "gönderir"
+    auth_user ||--o{ mesajlar_mesaj : "alır"
+
+    auth_user {
+        integer id PK
+        varchar username UK
+    }
+    profil_profil {
+        bigint id PK
+        integer kullanici_id FK,UK
+        varchar aranan_sehir
+        jsonb aranan_ilceler
+        numeric kira_butcesi_min
+        numeric kira_butcesi_max
+    }
+    roommate_listing {
+        bigint id PK
+        integer sahip_id FK
+        varchar ilan_turu
+        numeric aylik_kira
+        numeric enlem
+        numeric boylam
+        boolean yayinda
+    }
+    roommate_listing_photo {
+        bigint id PK
+        bigint ilan_id FK
+        smallint sira
+        varchar mime_turu
+        bytea icerik
+    }
+    mesajlar_mesaj {
+        bigint id PK
+        integer gonderen_id FK
+        integer alici_id FK
+        text icerik
+        timestamptz gonderilme_tarihi
+    }
+```
+
+### Uyum hesabı
+
+```mermaid
+sequenceDiagram
+    actor K as Kullanıcı
+    participant R as React
+    participant D as Django API
+    participant P as PostgreSQL
+    participant M as Uyum modeli
+
+    K->>R: Aday için uyumu hesapla
+    R->>D: POST /api/profil/uyum/ (aday_profil_id)
+    D->>P: Oturum sahibinin profilini ve aktif aday profilini oku
+    P-->>D: Profil alanları
+    D->>D: Yaş ve yaşam tercihlerini model girdisine dönüştür
+    D->>M: İki profil için uyumu hesapla
+    M-->>D: Skor ve açıklamalar
+    D-->>R: skor, aciklamalar
+    R-->>K: Uyum sonucunu göster
+```
+
+## Yerel kurulum
+
+Gereksinimler Windows PowerShell, Python 3.13, Node.js 24 ve npm ile PostgreSQL 18 ve `psql`. Aşağıdaki komutları depo kökünde çalıştırın.
+
+### 1. Ortam değişkenlerini ayarlayın
 
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 notepad .env
 ```
 
-`.env` zaten varsa kopyalama komutunu kullanmayın; kendi yerel dosyanızı koruyun. Şu örnek bağlantı değerlerini ve size ait iki gizli değeri doldurun:
+Örnek dosyada `DB_NAME=roommate_ai`, `DB_USER=roommate_app`, `DB_HOST=localhost` ve `DB_PORT=5433` tanımlıdır. Portu yerel PostgreSQL sunucunuzla eşleştirin. `DB_PASSWORD` alanına uygulama rolünün parolasını girin. `DJANGO_SECRET_KEY` için aşağıdaki komutla bir anahtar üretip `.env` içine kaydedin.
 
-```dotenv
-DB_NAME=roommate_ai
-DB_USER=roommate_app
-DB_HOST=localhost
-DB_PORT=5433
-DB_PASSWORD=<yalnizca-kendi-yerel-parolaniz>
-DJANGO_SECRET_KEY=<yalnizca-kendi-yerel-anahtariniz>
+```powershell
+py -3.13 -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-Django anahtarını yerelde üretmek için `py -3.13 -c "import secrets; print(secrets.token_urlsafe(48))"` kullanılabilir. Değeri yalnız .env içine koyun. Bu komutun çıktısını paylaşmayın veya kaynak dosyasına eklemeyin. Kaynakta sabit, paylaşılan SECRET_KEY bulunmaz.
-
-`.env`, `.local/`, veritabanı yedekleri ve sanal ortam Git dışında tutulur. `.env.example` yalnız örnek bağlantı değerlerini ve **boş** gizli değişkenleri içerir. Gerçek kullanıcı verisi, PostgreSQL data klasörü ve veritabanı dump'ı bu teslimatın parçası değildir.
-
-## 2. PostgreSQL rolünü ve boş veritabanını hazırlayın
-
-Önce mevcut rol/veritabanını kontrol edin. Veritabanı zaten varsa yeniden oluşturulmaz; mevcut rolün parolası değiştirilmez.
+### 2. Veritabanını hazırlayın
 
 ```powershell
 & "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h localhost -p 5433 -U postgres -d postgres -f .\database\bootstrap.psql
 ```
 
-PostgreSQL yönetici parolası psql tarafından terminalde sorulur; kaynak koduna veya komut argümanına yazılmaz. Betik:
+Komuttaki portu ve `psql.exe` yolunu gerekirse yerel kurulumunuza göre düzenleyin. Betik, eksikse `roommate_app` rolünü ve `roommate_ai` veritabanını oluşturur. Yeni rolün parolası sorulduğunda `.env` içindeki `DB_PASSWORD` ile aynı değeri kullanın. Betik mevcut rolün parolasını ve mevcut verileri korur.
 
-1. `roommate_app` rolü yoksa oluşturur ve **yeni rolün** parolasını interaktif sorar. `.env` içindeki DB_PASSWORD aynı olmalıdır.
-2. Rol zaten varsa parolayı korur; `.env` içine o rolün bilinen yerel parolasını siz yazarsınız.
-3. `roommate_ai` yoksa oluşturur; varsa veri ve tabloları korur.
-4. Uygulama rolüne veritabanı bağlantısı ile public şeması kullanım/oluşturma hakkı verir.
-
-`bootstrap.psql` psql meta komutları içerir; pgAdmin Query Tool'a doğrudan yapıştırılmamalıdır. Mevcut tablolar başka role aitse migration yetkisi ayrıca incelenmelidir; betik tablo sahipliğini veya mevcut kullanıcı parolalarını değiştirmez. Dolu veritabanındaki şema işlemlerinden önce kendi yerel yedeğinizi alın; yedeği Git'e eklemeyin.
-
-## 3. Python ve frontend bağımlılıkları
-
-Kök `.venv` kullanımı backend kaynaklarını değiştirmez:
+### 3. Bağımlılıkları kurun ve migration’ları uygulayın
 
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r .\database\requirements-runtime.txt
 npm.cmd --prefix frontend ci
-```
-
-`.venv` zaten varsa oluşturma adımını atlayın. Mevcut `backend/.venv` ortamı da başlatma betikleri tarafından alternatif olarak desteklenir; kök `.venv` önceliklidir. Django, fotoğraf doğrulama ve uyum modeli bağımlılıkları `database/requirements-runtime.txt` içinde sabitlenmiştir.
-
-## 4. Mevcut Django migration'larını uygulayın
-
-```powershell
 .\.venv\Scripts\python.exe -B .\database\check_backend_contract.py
 .\database\manage.ps1 check
-.\database\manage.ps1 showmigrations
 .\database\manage.ps1 migrate --plan
 .\database\manage.ps1 migrate --noinput
 ```
 
-İlk komut eksik backend sözleşmesi bildiriyorsa [Yaren'e notu](database/BACKEND_UYUM_NOTU.md) çözmeden tam uygulama kurulumuna devam etmeyin. Dosya eksikliği veritabanını sıfırlayarak giderilmez.
+Başlatma betikleri varsa kök `.venv` ortamına öncelik verir ve alternatif olarak `backend/.venv` ortamını destekler. `manage.ps1`, `.env` değerlerini Django sürecine aktarır.
 
-Django hesap, profil, mesaj ve ilan tablolarını kendi migration’larıyla yönetir. Beklenen profil migration'ları `0001_initial` ve çalışan yerel sürümün `0002_profil_ai_uyumluluk_alanlari` dosyasıdır. Mevcut tablolar elle kopyalanmaz; `--fake`, `flush`, `DROP DATABASE`, eski migration silme/değiştirme kullanılmaz. `manage.ps1`, .env değerlerini sürece aktarır; backend kendi başına .env okumaz.
-
-## 5. Ek veritabanı şemasını isteğe bağlı inceleyin
-
-Migration'lar tamamlandıktan sonra uygulama kullanıcısıyla Django dbshell açın. psql PATH üzerinde olmalı:
-
-```powershell
-$env:Path = "C:\Program Files\PostgreSQL\18\bin;" + $env:Path
-.\database\manage.ps1 dbshell
-```
-
-psql içinde (dbshell çalışma dizini backend olduğundan yol `../database/`):
-
-```sql
-\i ../database/messaging_matches.sql
-\i ../database/database_schema.sql
-\q
-```
-
-İlk dosya `roommate_match`, `roommate_conversation`, `roommate_message` tablolarını PK/FK/UNIQUE/CHECK kurallarıyla ekler; var olan tabloları silmez. İkinci dosya salt okunur şema doğrulamasıdır. Ek şema CREATE IF NOT EXISTS kullanır; önceden farklı tasarımla oluşturulmuş aynı adlı tabloları otomatik düzeltmez. Bu durumda [veri sözlüğünü](database/database_documentation.md) inceleyin.
-
-Mevcut mesajlaşma API’si Django’nun `mesajlar_mesaj` tablosunu kullanır. Bu SQL taslağı uygulamayı çalıştırmak için gerekli değildir.
-
-## 6. Backend ve frontend'i başlatın
-
-Backend sözleşmesi ve migration'lar uygun olduğunda tek komut:
+### 4. Uygulamayı başlatın
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-Uygulama: **http://127.0.0.1:5173**. Betik backend'i 127.0.0.1:8000 ve Vite'ı 127.0.0.1:5173 üzerinde arka planda başlatır. Günlükler .local altındadır. Migration veya veri silme işlemi yapmaz. Aynı portta başka bir proje açıksa o süreci yanlışlıkla kullanmamak için portu kontrol edin.
+Tarayıcıda [http://127.0.0.1:5173](http://127.0.0.1:5173) adresini açıp bir deneme hesabı oluşturun. Django API `127.0.0.1:8000` adresinde çalışır. Başlatma betiği günlükleri `.local/` klasörüne yazar.
 
-Alternatif: ayrı iki PowerShell terminalinde, depo kökünden:
+İki ayrı terminal kullanmak için depo kökünde birinde `.\database\run-backend.ps1`, diğerinde `npm.cmd --prefix frontend run dev` çalıştırın.
 
-```powershell
-# Terminal 1
-.\database\run-backend.ps1
-# Terminal 2
-npm.cmd --prefix frontend run dev
-```
+### Harita
 
-Bu alternatif komutlar sözleşme kontrolünü otomatik çalıştırmaz; 4. adımdaki kontrol önceden geçmelidir. Terminallerde Ctrl+C ile kapatabilirsiniz. Farklı hostlar arasında geçiş çerez oturumunu ayırır; sunum sırasında aynı 127.0.0.1 adresini kullanın.
+Harita varsayılan olarak Leaflet ve OpenStreetMap kullanır. Google Maps için Maps JavaScript API’yi etkinleştirin ve kök `.env` dosyasında web adresiyle sınırlandırılmış `VITE_GOOGLE_MAPS_API_KEY` değerini tanımlayın. `VITE_GOOGLE_MAPS_MAP_ID` isteğe bağlıdır. Yerel denemede varsayılan `DEMO_MAP_ID` kullanılır. Değişiklikten sonra Vite’ı yeniden başlatın.
 
-Vite yerel `/api/` isteklerini Django API’sine aktarır. CSRF çerezi `/api/session-csrf/` üzerinden alınır. Üretim yayını için bu geliştirme proxy'si yeterli değildir; backend sahibiyle HTTPS/hosting düzeni ayrıca yapılmalıdır.
+## API özeti
 
+Vite, geliştirme ortamındaki `/api/` isteklerini Django’ya yönlendirir. Yazma istekleri için istemci `GET /api/session-csrf/` ile CSRF çerezini alır ve uygun isteklerde `X-CSRFToken` başlığını gönderir.
 
-## İlan API’si
+| Yol | İşlev |
+| --- | --- |
+| `/api/kayit/`, `/api/giris/`, `/api/cikis/` | Kayıt ve Django oturum yönetimi |
+| `/api/profil/`, `/api/profil/olustur/` | Kendi yaşam profilini görüntüleme, güncelleme ve oluşturma |
+| `/api/profil/adaylar/`, `/api/profil/adaylar/{id}/` | Aday listesi ve detay. `?page=1` ile sayfalama açılır |
+| `POST /api/profil/uyum/` | `aday_profil_id` ile uyum skoru ve açıklamalar |
+| `/api/mesajlar/`, `/api/mesajlar/{aday_profil_id}/` | Konuşma listesi ve adayla mesajlaşma |
+| `GET /api/ilanlar/`, `GET /api/ilanlar/{id}/` | Yayındaki ilanlar ve ilan detayı |
+| `POST /api/ilanlar/` | Fotoğraflı ilan yayımlama |
 
-İlan tablolarını oluşturmak için proje kökünden `.\database\manage.ps1 migrate ilanlar` çalıştırın. Fotoğraf doğrulaması için çalışma zamanı bağımlılıkları arasında Pillow bulunur. İlan uç noktaları Django oturumuyla çalışır. İlan oluşturan istemci CSRF çerezini ve başlığını da göndermelidir.
+İlan listesi 20’şer kayıt döndürür. `sehir`, tekrarlanabilir `ilce`, `min_kira`, `max_kira`, `ilan_turu`, `oda_turu` ve `page` parametrelerini destekler. `harita=true` aynı filtreleri uygular ve koordinatlı ilanları döndürür.
 
-- `GET /api/ilanlar/` yayındaki ilanları 20’şer döndürür. Yanıtta `count`, `next`, `previous` ve `results` alanları bulunur.
-- Filtreler `sehir`, tekrarlanabilir `ilce`, `min_kira`, `max_kira`, `ilan_turu`, `oda_turu` ve `page` parametreleridir. Örnek URL `/api/ilanlar/?sehir=istanbul&ilce=kadikoy&ilce=uskudar&min_kira=10000&max_kira=25000`.
-- `harita=true` aynı filtreleri uygular ve yalnızca koordinatı bulunan ilanları döndürür. `enlem` ve `boylam` sayı olarak gelir. Liste görünümünde koordinatsız ilanların iki alanı da `null` olabilir.
-- `GET /api/ilanlar/{id}/` ilan detayını ve sıralı fotoğraf bağlantılarını döndürür. Fotoğraf bağlantıları da oturum gerektirir.
-- `POST /api/ilanlar/` bir `multipart/form-data` isteğiyle ilan yayınlar. Alanlar `baslik`, `aciklama`, `ilan_turu` (`ev` veya `oda`), `oda_turu`, `sehir_kodu`, `ilce_kodu`, `aylik_kira`, `esyali` ve `alan_m2` değerleridir. `fotograf_dosyalari` alanı bir ile beş arasında JPEG, PNG veya WebP dosyası için aynı adla tekrarlanır. İsteğe bağlı `enlem` ve `boylam` birlikte gönderilir. Sahip, oturumdan atanır.
-- Konum kodları küçük ASCII harf, rakam ve kısa çizgiyle yazılır. Ev ilanlarında oda kodları `studyo`, `1+1`, `2+1` ve `3+1`. Oda ilanlarında `tek_kisilik` ve `paylasimli` kullanılır.
-- Aday API’si `GET /api/profil/adaylar/{id}/` ile aday detayını, `GET /api/profil/adaylar/?page=1` ile sayfalanmış aday listesini sunar. Parametresiz aday isteği mevcut React ekranları için dizi döndürür.
-
-## Google Maps
-
-İlan haritasını açmak için Google Cloud projesinde Maps JavaScript API’yi etkinleştirin ve tarayıcı anahtarını proje kökündeki `.env` dosyasında `VITE_GOOGLE_MAPS_API_KEY` olarak tanımlayın. Anahtarı Maps JavaScript API ve uygulamanın web adresleriyle sınırlandırın. Üretimde kendi harita kimliğinizi `VITE_GOOGLE_MAPS_MAP_ID` olarak verin. Yerel deneme için varsayılan `DEMO_MAP_ID` kullanılabilir. Vite’ı yeniden başlatın veya üretim derlemesini yenileyin. Anahtar yoksa harita OpenStreetMap ile açılır. Harita yüklenemezse ilan listesi kullanılabilir.
-
-## Ekranlar ve çalışan kapsam
-
-| Ekran | Durum |
-|---|---|
-| Ana sayfa, kayıt/giriş/çıkış | Mevcut Django hesap API'leriyle çalışır |
-| Profil, yaşam alışkanlıkları | Kendi profilini oluşturma/okuma/güncelleme |
-| Konum ve bütçe | Arama tercihini profile kaydeder; üç yeni alan için yukarıdaki backend uyumu gerekir |
-| Ev arkadaşı adayları | Sayfalı aday listesi ve aday detay API’si |
-| AI uyumluluk sonuçları | Eğitilmiş modelden uyum skoru ve açıklamalar |
-| Mesajlaşma | Katılımcıların erişebildiği veritabanına kayıtlı konuşmalar |
-| Ev ve oda ilanları | Kalıcı ilan ve fotoğraf kaydı, konum ve kira filtreleri, detay ve harita |
-
-Bir mevcut Django süreci eski kodla çalışıyorsa durdurun ve başlatma komutunu tekrar çalıştırın.
+İlan oluşturma isteği `multipart/form-data` biçiminde `baslik`, `aciklama`, `ilan_turu`, `oda_turu`, `sehir_kodu`, `ilce_kodu`, `aylik_kira`, `esyali` ve `alan_m2` alanlarını içerir. `fotograf_dosyalari` alanı bir ile beş JPEG, PNG veya WebP dosyası için tekrarlanır. Konum eklenirse `enlem` ve `boylam` birlikte gönderilir. Fotoğraf bağlantıları oturum gerektirir.
 
 ## Kontroller
 
@@ -163,6 +176,18 @@ npm.cmd --prefix frontend run build
 .\database\verify.ps1
 ```
 
-verify.ps1 için backend/veritabanı sözleşmesi uygun, servisler açık ve UI'dan oluşturulmuş en az bir **deneme** hesabı olmalıdır. Betik ayrı bir verify_* hesabı oluşturur/günceller; parolası ve raporu yalnız .local içinde tutulur. Mevcut kullanıcıları silmez. Mesaj kısıt testleri transaction içinde geri alınır. Temiz kurulumda ortak bir kullanıcı parolası veya gerçek kullanıcı kaydı içe aktarılmaz; herkes kendi hesabını UI'dan oluşturur.
+Sistem doğrulaması için servisler çalışıyor olmalı ve arayüzden en az bir deneme hesabı oluşturulmalıdır. Betik doğrulama hesabını ve raporu `.local/` üzerinden yönetir.
 
-Şema: [ER diyagramı](database/ER_Diagram.md) · [API/veri sözleşmesi](database/common_data_contract.md) · [Yaren'e uyum notu](database/BACKEND_UYUM_NOTU.md).
+## Kaynaklar
+
+| Yol | İçerik |
+| --- | --- |
+| [frontend/](frontend/) | React ekranları ve API istemcisi |
+| [backend/](backend/) | Django API, modeller ve migration’lar |
+| [ai/](ai/) | Model eğitimi, veri dosyaları ve uyum tahmini |
+| [database/](database/) | PostgreSQL kurulumu, çalışma zamanı betikleri ve belgeler |
+| [Sunum rehberi](SUNUM_REHBERI.md) | Sunum öncesi hazırlık ve demo |
+| [API ve veri sözleşmesi](database/common_data_contract.md) | Entegrasyon ayrıntıları |
+| [Ek SQL şemasının ER diyagramı](database/ER_Diagram.md) | `messaging_matches.sql` ile kurulabilen isteğe bağlı eşleşme ve konuşma tabloları |
+
+**Katkılar.** Beyhan frontend, veritabanı şeması, bağlantı ve kurulum betikleri ile belgeler üzerinde çalıştı. Yaren backend, API’ler ve uyum algoritması üzerinde çalıştı.
